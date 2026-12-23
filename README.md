@@ -39,6 +39,11 @@ Paper-trading result over the race window: equity **$100,160.85**
 (+0.161% from $100,000), **19 fills**, position flat at the end.
 This is paper money only; no real funds were traded.
 
+Provenance note: the version that actually traded was commit
+`44c4a695` (22 Dec 19:42 WIB). `python/bot.py` in this commit is
+a fresh in-window rewrite (23 Dec 08:58 WIB) with the same
+strategy and caps; it has not traded.
+
 Honest note: the bot process died on 22 Dec at 22:36 WIB after
 repeated connection errors, and the remaining BTC position was
 closed manually the next morning (23 Dec) while the race window

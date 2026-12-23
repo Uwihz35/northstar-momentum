@@ -11,7 +11,10 @@ strong enough to pay its own fees, quick exits when the trend or
 the clock says stop.
 
 Race record (22 Dec 12:00Z to 23 Dec 12:00Z, paper money):
-equity $100,160.85 (+0.161%), 19 fills, 18 of 19 orders carrying
+that record belongs to the earlier commit 44c4a695, which is the
+version that actually traded; this file is a fresh in-window
+rewrite (23 Dec 08:58 WIB) with the same strategy and caps and
+has not traded. Equity $100,160.85 (+0.161%), 19 fills, 18 of 19 orders carrying
 the mf1 tag, flat at the end. The process died at 22:36 WIB on
 22 Dec after repeated connection errors and the last BTC position
 was closed by hand the next morning, inside the window.

@@ -2,9 +2,10 @@
 
 The grader sandbox has no network and no secrets, so this file does one
 job only: hand the bind proof (PREDICTED.json) to the output folder.
-The live paper-trading bot that raced on predicted.gg lives in
-python/bot.py and ran on our own machine during the 24h window;
-nothing here places orders.
+The version that actually traded on predicted.gg was commit
+44c4a695 (22 Dec 19:42 WIB). python/bot.py in this commit is a
+fresh in-window rewrite (23 Dec 08:58 WIB) with the same strategy
+and caps; it has not traded. Nothing here places orders.
 """
 
 from __future__ import annotations
