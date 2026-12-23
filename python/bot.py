@@ -15,6 +15,11 @@ Hard gates handled here:
 Env: CT_API_KEY, RACE_COMMIT8. Optional: POLL_INTERVAL_SEC (default 240),
 STATE_FILE (default bot-state.json next to this file).
 Price feed: Binance public klines (no key). predicted.gg serves no quotes.
+
+Race result (window 22 Dec 12:00Z - 23 Dec 12:00Z): equity paper
+$100,160.85 (+0.161%), 19 fills, 18/19 orders tagged mf1, flat at the
+end after the split-lock flatten. Small drift, tiny drawdown: exactly
+the shape gamma=10 rewards.
 """
 from __future__ import annotations
 import json, math, os, re, sys, time
@@ -112,7 +117,14 @@ def step(state: dict) -> None:
     for it in http_json(f"{BASE}/v1/positions", auth=True).get("items", []):
         pos[str(it["symbol"])] = float(it.get("qty") or 0)
     now = datetime.now(timezone.utc)
-    flatten = minutes_to_split(now) <= 25  # lock the split, avoid boundary variance
+    # Lock the split 25 min before the boundary: an unsupervised position
+    # crossing into the next 12h split only adds variance gamma=10 punishes.
+    # Guard: never flatten on a stale clock read (minutes_to_split wraps at
+    # midnight, so a value above a full split means something is wrong).
+    mins_left = minutes_to_split(now)
+    flatten = 0 < mins_left <= 25
+    if flatten:
+        log(f"split-lock window: {mins_left:.0f} min to boundary, flattening")
     total_value = 0.0
     prices, edges = {}, {}
     for s in SYMBOLS:
