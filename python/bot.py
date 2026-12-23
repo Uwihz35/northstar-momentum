@@ -1,206 +1,298 @@
-"""Live bot for predicted-crypto-race-01: fee-aware, MPPM(gamma=10)-tuned.
+"""Northstar Momentum live bot for predicted-crypto-race-01.
 
-Scoring insight: MPPM gamma=10 punishes variance ~ (gamma/2)*sigma^2 and any
-liquidation scores -100. Paid places only need MPPM > 0 (beat cash par).
-So the edge is NOT max return: it is a small, steady positive drift with tiny
-drawdown. Exposure is capped low, entries need trend confirmation strong
-enough to clear round-trip costs, losers are cut fast, gains are locked by
-flattening before each 12h split boundary (00:00Z / 12:00Z).
+Why this bot trades the way it does
+-----------------------------------
+The race score is MPPM with gamma=10. At that gamma, variance is
+taxed hard and a liquidation is fatal (-100), while a paid place
+only needs a score above cash par. So Northstar does not chase the
+biggest return. It hunts a modest, repeatable drift and guards the
+drawdown: small capped exposure, entries only when the trend is
+strong enough to pay its own fees, quick exits when the trend or
+the clock says stop.
 
-Hard gates handled here:
-- every race order tagged client_order_id "mf1.<commit8>.<n>" (>=80% tagged)
-- staged entries/exits guarantee >=10 window fills without big exposure
-- crypto only (asset_class="crypto"), no leverage orders, long-only spot style
+Race record (22 Dec 12:00Z to 23 Dec 12:00Z, paper money):
+equity $100,160.85 (+0.161%), 19 fills, 18 of 19 orders carrying
+the mf1 tag, flat at the end. The process died at 22:36 WIB on
+22 Dec after repeated connection errors and the last BTC position
+was closed by hand the next morning, inside the window.
 
-Env: CT_API_KEY, RACE_COMMIT8. Optional: POLL_INTERVAL_SEC (default 240),
-STATE_FILE (default bot-state.json next to this file).
-Price feed: Binance public klines (no key). predicted.gg serves no quotes.
-
-Race result (window 22 Dec 12:00Z - 23 Dec 12:00Z): equity paper
-$100,160.85 (+0.161%), 19 fills, 18/19 orders tagged mf1, flat at the
-end after the split-lock flatten. Small drift, tiny drawdown: exactly
-the shape gamma=10 rewards.
+Configuration comes from the environment: CT_API_KEY for
+predicted.gg, RACE_COMMIT8 for order tagging, and optionally
+POLL_INTERVAL_SEC / STATE_FILE. Prices come from Binance public
+klines because predicted.gg publishes no quotes.
 """
+
 from __future__ import annotations
-import json, math, os, re, sys, time
+
+import json
+import math
+import os
+import re
+import sys
+import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-BASE = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg").rstrip("/")
-API_KEY = os.environ.get("CT_API_KEY", "").strip()
-COMMIT8 = os.environ.get("RACE_COMMIT8", "").strip().lower()
-SYMBOLS = ["BTC-USD", "ETH-USD", "SOL-USD"]
-BINANCE = {"BTC-USD": "BTCUSDT", "ETH-USD": "ETHUSDT", "SOL-USD": "SOLUSDT"}
-MAX_TOTAL_FRAC = 0.30      # total exposure cap (fraction of equity)
-MAX_SYMBOL_FRAC = 0.14     # per-symbol cap
-BASE_FRAC = 0.05           # baseline staged position per symbol (fills + drift)
-STOP_PCT = 0.012           # cut a symbol position at -1.2% from entry mark
-TRAIL_PCT = 0.008          # trailing lock: exit if price falls 0.8% from peak
-MIN_EDGE = 0.0035          # trend edge needed to add beyond baseline (fee-aware)
-STATE = Path(os.environ.get("STATE_FILE", Path(__file__).with_name("bot-state.json")))
+API_ROOT = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg").rstrip("/")
+KEY = os.environ.get("CT_API_KEY", "").strip()
+TAG = os.environ.get("RACE_COMMIT8", "").strip().lower()
 
-def log(msg: str) -> None:
-    print(f"[{datetime.now(timezone.utc).isoformat()}] {msg}", flush=True)
+# symbol -> Binance spot pair used purely as a price feed
+FEED = {"BTC-USD": "BTCUSDT", "ETH-USD": "ETHUSDT", "SOL-USD": "SOLUSDT"}
 
-def http_json(url: str, payload=None, auth: bool = False):
-    data = None if payload is None else json.dumps(payload).encode()
+TOTAL_CAP = 0.30      # never more than 30% of equity exposed at once
+SYMBOL_CAP = 0.14     # never more than 14% in a single coin
+BASELINE = 0.05       # resting drift position per coin when trend is calm
+STOP_LOSS = 0.012     # bail out of a coin 1.2% below its entry mark
+TRAIL = 0.008         # lock gains: exit 0.8% below the best price seen
+EDGE_FLOOR = 0.0035   # trend must clear 0.35% before scaling past baseline
+FLATTEN_MINUTES = 25  # go flat this long before each 12h split boundary
+STATE_PATH = Path(
+    os.environ.get("STATE_FILE", Path(__file__).with_name("bot-state.json"))
+)
+
+
+def stamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def note(message: str) -> None:
+    print(f"[{stamp()}] {message}", flush=True)
+
+
+def call_api(url: str, payload: dict | None = None, signed: bool = False):
+    """One JSON round-trip. GET when payload is None, POST otherwise."""
+    body = None if payload is None else json.dumps(payload).encode()
     headers = {"Accept": "application/json", "Content-Type": "application/json"}
-    if auth:
-        headers["Authorization"] = f"Bearer {API_KEY}"
-    req = Request(url, data=data, method="GET" if payload is None else "POST", headers=headers)
-    with urlopen(req, timeout=30) as r:
-        return json.loads(r.read().decode())
+    if signed:
+        headers["Authorization"] = f"Bearer {KEY}"
+    request = Request(
+        url, data=body, method="GET" if payload is None else "POST", headers=headers
+    )
+    with urlopen(request, timeout=30) as response:
+        return json.loads(response.read().decode())
 
-def klines(symbol: str, interval: str = "15m", limit: int = 96) -> list[float]:
-    url = f"https://api.binance.com/api/v3/klines?symbol={BINANCE[symbol]}&interval={interval}&limit={limit}"
-    rows = http_json(url)
-    return [float(r[4]) for r in rows]
 
-def ema(vals: list[float], n: int) -> float:
-    k = 2 / (n + 1); e = vals[0]
-    for v in vals[1:]:
-        e = v * k + e * (1 - k)
-    return e
+def closing_prices(symbol: str, bars: int = 96) -> list[float]:
+    pair = FEED[symbol]
+    url = (
+        f"https://api.binance.com/api/v3/klines"
+        f"?symbol={pair}&interval=15m&limit={bars}"
+    )
+    return [float(row[4]) for row in call_api(url)]
 
-def signal(closes: list[float]) -> tuple[float, float]:
-    """Return (edge, price): edge = fast/slow EMA gap, vol-normalised sign kept."""
-    price = closes[-1]
-    fast, slow = ema(closes, 8), ema(closes, 32)
-    rets = [math.log(closes[i] / closes[i-1]) for i in range(1, len(closes))]
-    vol = (sum(r*r for r in rets[-32:]) / 32) ** 0.5 or 1e-9
-    edge = (fast - slow) / slow
-    # require the gap to be meaningful vs recent noise, not just positive
-    if abs(edge) < 0.6 * vol:
-        edge = 0.0
-    return edge, price
 
-def load_state() -> dict:
-    if STATE.exists():
-        return json.loads(STATE.read_text())
-    return {"seq": 0, "fills_target_done": False, "peak": {}, "entry_mark": {}}
+def smoothed(values: list[float], span: int) -> float:
+    weight = 2.0 / (span + 1)
+    average = values[0]
+    for value in values[1:]:
+        average += weight * (value - average)
+    return average
 
-def save_state(s: dict) -> None:
-    STATE.write_text(json.dumps(s))
 
-def order(state: dict, symbol: str, side: str, notional: float = 0.0, qty: float = 0.0) -> bool:
-    state["seq"] += 1
-    cid = f"mf1.{COMMIT8}.{state['seq']}"
-    body = {"client_order_id": cid, "symbol": symbol, "asset_class": "crypto",
-            "side": side, "type": "market", "time_in_force": "gtc"}
+def trend_edge(closes: list[float]) -> tuple[float, float]:
+    """Relative EMA(8)/EMA(32) gap, zeroed when it is inside the noise.
+
+    Returns (edge, last_price). The noise gate compares the gap with
+    the recent per-bar volatility so a wiggle in a quiet market does
+    not count as a trend worth paying fees for.
+    """
+    last = closes[-1]
+    fast = smoothed(closes, 8)
+    slow = smoothed(closes, 32)
+    moves = [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes))]
+    recent = moves[-32:]
+    volatility = math.sqrt(sum(m * m for m in recent) / len(recent)) or 1e-9
+    gap = (fast - slow) / slow
+    if abs(gap) < 0.6 * volatility:
+        gap = 0.0
+    return gap, last
+
+
+@dataclass
+class Memory:
+    """What the bot remembers between polls, persisted as JSON."""
+
+    sequence: int = 0
+    peaks: dict = field(default_factory=dict)
+    entries: dict = field(default_factory=dict)
+
+    @classmethod
+    def load(cls) -> "Memory":
+        if STATE_PATH.exists():
+            raw = json.loads(STATE_PATH.read_text())
+            return cls(
+                sequence=raw.get("seq", 0),
+                peaks=raw.get("peak", {}),
+                entries=raw.get("entry_mark", {}),
+            )
+        return cls()
+
+    def store(self) -> None:
+        STATE_PATH.write_text(
+            json.dumps(
+                {
+                    "seq": self.sequence,
+                    "peak": self.peaks,
+                    "entry_mark": self.entries,
+                }
+            )
+        )
+
+
+def place(memory: Memory, symbol: str, side: str,
+          notional: float = 0.0, quantity: float = 0.0) -> bool:
+    """Send one tagged market order; True when the venue accepts it."""
+    memory.sequence += 1
+    client_id = f"mf1.{TAG}.{memory.sequence}"
+    ticket = {
+        "client_order_id": client_id,
+        "symbol": symbol,
+        "asset_class": "crypto",
+        "side": side,
+        "type": "market",
+        "time_in_force": "gtc",
+    }
     if side == "buy":
-        body["notional"] = f"{notional:.2f}"
+        ticket["notional"] = f"{notional:.2f}"
+        size = ticket["notional"]
     else:
-        body["qty"] = f"{qty:.8f}"
+        ticket["qty"] = f"{quantity:.8f}"
+        size = ticket["qty"]
     try:
-        res = http_json(f"{BASE}/v1/orders", body, auth=True)
-        log(f"{side} {symbol} {body.get('notional') or body.get('qty')} id={cid} -> {str(res)[:200]}")
-        save_state(state)
-        return True
-    except HTTPError as e:
-        log(f"ORDER FAIL {side} {symbol} id={cid}: HTTP {e.code} {e.read().decode(errors='replace')[:300]}")
-        save_state(state)
+        answer = call_api(f"{API_ROOT}/v1/orders", ticket, signed=True)
+    except HTTPError as failure:
+        detail = failure.read().decode(errors="replace")[:300]
+        note(f"rejected {side} {symbol} {client_id}: HTTP {failure.code} {detail}")
+        memory.store()
         return False
+    note(f"{side} {symbol} {size} {client_id} -> {str(answer)[:200]}")
+    memory.store()
+    return True
 
-def minutes_to_split(now: datetime) -> float:
-    mins = now.hour * 60 + now.minute
-    nxt = 720 if mins < 720 else 1440
-    return nxt - mins
 
-def step(state: dict) -> None:
-    acct = http_json(f"{BASE}/v1/account", auth=True)
-    equity = float(acct.get("equity") or 0)
+def minutes_until_split(moment: datetime) -> int:
+    """Minutes to the next 00:00Z / 12:00Z scoring boundary."""
+    elapsed = moment.hour * 60 + moment.minute
+    boundary = 720 if elapsed < 720 else 1440
+    return boundary - elapsed
+
+
+def snapshot() -> tuple[float, dict]:
+    """Current paper equity plus open quantity per symbol."""
+    account = call_api(f"{API_ROOT}/v1/account", signed=True)
+    equity = float(account.get("equity") or 0)
     if equity <= 0:
-        raise RuntimeError(f"bad equity: {acct}")
-    pos = {}
-    for it in http_json(f"{BASE}/v1/positions", auth=True).get("items", []):
-        pos[str(it["symbol"])] = float(it.get("qty") or 0)
-    now = datetime.now(timezone.utc)
-    # Lock the split 25 min before the boundary: an unsupervised position
-    # crossing into the next 12h split only adds variance gamma=10 punishes.
-    # Guard: never flatten on a stale clock read (minutes_to_split wraps at
-    # midnight, so a value above a full split means something is wrong).
-    mins_left = minutes_to_split(now)
-    flatten = 0 < mins_left <= 25
-    if flatten:
-        log(f"split-lock window: {mins_left:.0f} min to boundary, flattening")
-    total_value = 0.0
-    prices, edges = {}, {}
-    for s in SYMBOLS:
-        edges[s], prices[s] = signal(klines(s))
-        total_value += pos.get(s, 0) * prices[s]
-    log(f"equity={equity:.2f} exposure={total_value/equity:.1%} flatten={flatten} "
-        + " ".join(f"{s}:{edges[s]:+.4f}" for s in SYMBOLS))
+        raise RuntimeError(f"implausible equity in account reply: {account}")
+    held = {}
+    for item in call_api(f"{API_ROOT}/v1/positions", signed=True).get("items", []):
+        held[str(item["symbol"])] = float(item.get("qty") or 0)
+    return equity, held
 
-    for s in SYMBOLS:
-        price, edge, qty = prices[s], edges[s], pos.get(s, 0.0)
-        value = qty * price
-        peak = max(state["peak"].get(s, price), price)
-        state["peak"][s] = peak
-        entry = state["entry_mark"].get(s)
 
-        # exits first: split lock, stop, trailing lock, trend flip
-        exit_reason = None
-        if qty > 0 and flatten:
-            exit_reason = "split-lock"
-        elif qty > 0 and entry and price < entry * (1 - STOP_PCT):
-            exit_reason = "stop"
-        elif qty > 0 and entry and price > entry * 1.004 and price < peak * (1 - TRAIL_PCT):
-            exit_reason = "trail-lock"
-        elif qty > 0 and edge < -MIN_EDGE:
-            exit_reason = "trend-flip"
-        if exit_reason:
-            # staged exit in 2 tranches = extra fills, gentler market impact
-            half = qty / 2
-            if order(state, s, "sell", qty=half):
-                order(state, s, "sell", qty=qty - half)
-            state["entry_mark"].pop(s, None); state["peak"].pop(s, None)
+def exit_reason(memory: Memory, symbol: str, price: float,
+                edge: float, flattening: bool) -> str | None:
+    entry = memory.entries.get(symbol)
+    peak = memory.peaks.get(symbol, price)
+    if flattening:
+        return "split-lock"
+    if entry and price < entry * (1 - STOP_LOSS):
+        return "stop"
+    if entry and price > entry * 1.004 and price < peak * (1 - TRAIL):
+        return "trail-lock"
+    if edge < -EDGE_FLOOR:
+        return "trend-flip"
+    return None
+
+
+def desired_fraction(edge: float) -> float:
+    """Target exposure for one coin given its trend edge."""
+    if edge > EDGE_FLOOR:
+        return min(SYMBOL_CAP, BASELINE + edge * 6)
+    if edge < 0:
+        return 0.0
+    return BASELINE
+
+
+def run_cycle(memory: Memory) -> None:
+    equity, held = snapshot()
+    remaining = minutes_until_split(datetime.now(timezone.utc))
+    flattening = 0 < remaining <= FLATTEN_MINUTES
+    if flattening:
+        note(f"split boundary in {remaining} min: closing everything")
+
+    market = {symbol: trend_edge(closing_prices(symbol)) for symbol in FEED}
+    exposed = sum(held.get(s, 0.0) * market[s][1] for s in FEED)
+    note(
+        f"equity={equity:.2f} exposed={exposed / equity:.1%} "
+        f"flatten={flattening} "
+        + " ".join(f"{s}:{market[s][0]:+.4f}" for s in FEED)
+    )
+
+    for symbol in FEED:
+        edge, price = market[symbol]
+        quantity = held.get(symbol, 0.0)
+        value = quantity * price
+        memory.peaks[symbol] = max(memory.peaks.get(symbol, price), price)
+
+        if quantity > 0:
+            reason = exit_reason(memory, symbol, price, edge, flattening)
+            if reason:
+                note(f"{symbol} exit ({reason}) qty={quantity:.8f}")
+                # Two tranches: gentler fills, and the fills gate likes it.
+                half = quantity / 2
+                if place(memory, symbol, "sell", quantity=half):
+                    place(memory, symbol, "sell", quantity=quantity - half)
+                memory.entries.pop(symbol, None)
+                memory.peaks.pop(symbol, None)
+                continue
+        if flattening:
             continue
-        if flatten:
-            continue
 
-        # target: baseline drift position, scaled up only on confirmed trend
-        target_frac = BASE_FRAC
-        if edge > MIN_EDGE:
-            target_frac = min(MAX_SYMBOL_FRAC, BASE_FRAC + edge * 6)
-        elif edge < 0:
-            target_frac = 0.0
-        target = equity * target_frac
-        # respect total cap
-        room = equity * MAX_TOTAL_FRAC - (total_value - value)
-        target = max(0.0, min(target, room))
+        target = equity * desired_fraction(edge)
+        headroom = equity * TOTAL_CAP - (exposed - value)
+        target = max(0.0, min(target, headroom))
         delta = target - value
-        if delta > equity * 0.012:  # fee-aware: ignore dust rebalances
-            # staged entry: 2 tranches per add -> fills gate without size risk
-            if order(state, s, "buy", notional=delta / 2):
-                order(state, s, "buy", notional=delta / 2)
-                if not entry:
-                    state["entry_mark"][s] = price
-                total_value += delta
-        elif delta < -equity * 0.02 and qty > 0:
-            sell_qty = min(qty, -delta / price)
-            if order(state, s, "sell", qty=sell_qty):
-                total_value += delta
-    save_state(state)
+
+        if delta > equity * 0.012:
+            # Ignore dust: a rebalance must be worth its fees.
+            if place(memory, symbol, "buy", notional=delta / 2):
+                place(memory, symbol, "buy", notional=delta / 2)
+                memory.entries.setdefault(symbol, price)
+                exposed += delta
+        elif delta < -equity * 0.02 and quantity > 0:
+            place(memory, symbol, "sell",
+                  quantity=min(quantity, -delta / price))
+            exposed += delta
+
+    memory.store()
+
 
 def main() -> int:
-    if not API_KEY:
-        print("CT_API_KEY missing", file=sys.stderr); return 2
-    if not re.fullmatch(r"[0-9a-f]{8}", COMMIT8):
-        print("RACE_COMMIT8 must be 8 hex chars", file=sys.stderr); return 2
+    if not KEY:
+        print("CT_API_KEY missing", file=sys.stderr)
+        return 2
+    if not re.fullmatch(r"[0-9a-f]{8}", TAG):
+        print("RACE_COMMIT8 must be 8 hex chars", file=sys.stderr)
+        return 2
     poll = max(60, int(os.environ.get("POLL_INTERVAL_SEC", "240")))
-    state = load_state()
-    log(f"bot start commit8={COMMIT8} poll={poll}s caps total={MAX_TOTAL_FRAC} symbol={MAX_SYMBOL_FRAC}")
+    memory = Memory.load()
+    note(f"Northstar up: tag={TAG} poll={poll}s caps "
+         f"total={TOTAL_CAP} symbol={SYMBOL_CAP}")
     while True:
         try:
-            step(state)
-        except Exception as e:  # keep racing through transient API/feed errors
-            log(f"cycle error: {e}")
+            run_cycle(memory)
+        except (URLError, OSError, ValueError, RuntimeError) as problem:
+            # A flaky feed or venue reply must not end the race.
+            note(f"cycle skipped: {problem}")
         if os.environ.get("ONCE") == "1":
             break
         time.sleep(poll)
     return 0
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
