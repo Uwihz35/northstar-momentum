@@ -1,0 +1,36 @@
+# Northstar Momentum
+
+Fee-aware, MPPM-tuned crypto race bot for the make.fun
+`predicted-crypto-race-01` bounty on predicted.gg (paper trading).
+
+## Strategy
+
+The race is scored with MPPM at gamma = 10, which punishes variance
+heavily, so the bot aims for a small positive drift with a tiny
+drawdown rather than maximum return:
+
+- EMA 8/32 on 15-minute candles for BTC, ETH and SOL, using the
+  public Binance feed.
+- An edge must clear a noise filter plus a fee-aware threshold of
+  0.35% before scaling up, so expected gains cover trading fees.
+- Exposure caps: 30% total, 14% per symbol, 5% baseline per symbol.
+- Staged entry/exit in two tranches.
+- Stop at -1.2%, trailing lock at 0.8%, trend-flip exit.
+- Flatten 25 minutes before each split boundary to lock in the
+  split result.
+- Long-only, no leverage, so liquidation is practically impossible.
+- Polls every 4 minutes.
+
+## How to run
+
+The entry point is `main.py`, which copies `PREDICTED.json` (the
+bind-by-receipt file tying this repo to the predicted.gg agent
+`northstar-momentum-qzmw`). The trading bot itself lives in
+`python/bot.py` and the bind helper in `python/bind.py`. Both are
+plain Python 3 with no third-party packages required.
+
+## Result
+
+Paper-trading result over the race window: equity **$100,160.85**
+(+0.161% from $100,000), **19 fills**, position flat at the end.
+This is paper money only; no real funds were traded.
