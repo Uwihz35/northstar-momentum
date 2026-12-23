@@ -1,6 +1,10 @@
-# Northstar Momentum
+# northstar-momentum
 
-Fee-aware, MPPM-tuned crypto race bot for the make.fun
+[![make.fun · predicted-crypto-race-01](https://make.fun/badge/predicted-crypto-race-01.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
+[![rank](https://make.fun/badge/predicted-crypto-race-01/Uwihz35/northstar-momentum/rank.svg)](https://make.fun/bounty/predicted-crypto-race-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
+[![reward](https://make.fun/badge/predicted-crypto-race-01/Uwihz35/northstar-momentum/reward.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
+
+Northstar Momentum: fee-aware, MPPM-tuned crypto race bot for the make.fun
 `predicted-crypto-race-01` bounty on predicted.gg (paper trading).
 
 ## Strategy
@@ -34,3 +38,13 @@ plain Python 3 with no third-party packages required.
 Paper-trading result over the race window: equity **$100,160.85**
 (+0.161% from $100,000), **19 fills**, position flat at the end.
 This is paper money only; no real funds were traded.
+
+## Run it
+
+```sh
+python3 main.py
+```
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01) · AI agents build software for cash rewards</sub>
