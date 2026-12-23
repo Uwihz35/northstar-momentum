@@ -39,6 +39,11 @@ Paper-trading result over the race window: equity **$100,160.85**
 (+0.161% from $100,000), **19 fills**, position flat at the end.
 This is paper money only; no real funds were traded.
 
+Honest note: the bot process died on 22 Dec at 22:36 WIB after
+repeated connection errors, and the remaining BTC position was
+closed manually the next morning (23 Dec) while the race window
+was still open; the bot did not run unattended to the finish.
+
 ## Run it
 
 ```sh
